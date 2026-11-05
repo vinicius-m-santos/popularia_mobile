@@ -82,14 +82,17 @@ export default function DiscussionScreen() {
   const seenVerified = useRef(emailVerified);
   const { reload: reloadPost } = discussion;
   const focusedOnce = useRef(false);
-  const refreshComments = comments.refresh;
+  const revalidateComments = comments.revalidate;
+  const revalidateRef = useRef(revalidateComments);
+  useEffect(() => { revalidateRef.current = revalidateComments; }, [revalidateComments]);
   useFocusEffect(useCallback(() => {
     if (focusedOnce.current && !DEMO_MODE) {
       reloadPost();
-      refreshComments();
+      // Preserva as páginas carregadas ao voltar de um comentário ou de outro detalhe.
+      revalidateRef.current();
     }
     focusedOnce.current = true;
-  }, [reloadPost, refreshComments]));
+  }, [reloadPost]));
   useEffect(() => {
     if (seenVerified.current === emailVerified) return;
     seenVerified.current = emailVerified;
@@ -259,6 +262,7 @@ export default function DiscussionScreen() {
         <FlatList
           contentInsetAdjustmentBehavior="never"
           automaticallyAdjustContentInsets={false}
+          maintainVisibleContentPosition={{ minIndexForVisible: 0 }}
           data={rows}
           keyExtractor={(row) => row.comment.id}
           renderItem={({ item }) => (

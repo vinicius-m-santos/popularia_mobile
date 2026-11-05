@@ -51,8 +51,12 @@ export default function NotificationsScreen() {
   const { revision, unreadCount, readIds, refreshUnread, read, readAll } = useNotifications();
   const toast = useToast();
   const refreshList = list.refresh;
+  const revalidateList = list.revalidate;
+  const revalidateRef = useRef(revalidateList);
   const focused = useRef(false);
   const active = useRef(false);
+
+  useEffect(() => { revalidateRef.current = revalidateList; }, [revalidateList]);
 
   const refresh = useCallback(() => {
     refreshList();
@@ -61,14 +65,14 @@ export default function NotificationsScreen() {
 
   useFocusEffect(useCallback(() => {
     active.current = true;
-    if (focused.current) refreshList();
+    // Revalida a janela carregada; puxar para atualizar continua recomeçando do topo.
+    if (focused.current) revalidateRef.current();
     focused.current = true;
     void refreshUnread();
     return () => { active.current = false; };
-  }, [refreshList, refreshUnread]));
+  }, [refreshUnread]));
 
   const previousRevision = useRef(revision);
-  const revalidateList = list.revalidate;
   useEffect(() => {
     if (previousRevision.current === revision || list.status !== 'success') return;
     previousRevision.current = revision;
@@ -86,7 +90,7 @@ export default function NotificationsScreen() {
       await readAll();
       if (!active.current) return;
       setAllReadIds((previous) => new Set([...previous, ...ids]));
-      refreshList();
+      revalidateList();
       toast.show('Todas as notificações foram marcadas como lidas.');
     } catch {
       if (!active.current) return;

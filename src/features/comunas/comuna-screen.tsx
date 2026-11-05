@@ -84,11 +84,14 @@ export default function ComunaScreen() {
   }, [comuna.data, id, setOn]);
   const seenVersion = useRef(postsVersion);
   const { refresh, refreshError } = posts;
+  const revalidatePosts = posts.revalidate;
   useEffect(() => {
     if (seenVersion.current === postsVersion) return;
     seenVersion.current = postsVersion;
-    refresh();
-  }, [postsVersion, refresh]);
+    // Publicar adiciona itens no topo; recarrega a janela para não perder as páginas abertas.
+    if (posts.status === 'success') revalidatePosts();
+    else refresh();
+  }, [posts.status, postsVersion, refresh, revalidatePosts]);
   useEffect(() => {
     if (refreshError) showToast(`Não foi possível atualizar. ${describeError(refreshError)}`);
   }, [refreshError, showToast]);

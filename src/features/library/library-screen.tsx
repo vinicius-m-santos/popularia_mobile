@@ -132,7 +132,7 @@ function DocumentLibrary({ scope, owner, comuna, collection, canAdd = false, tit
   const add = () => router.push({ pathname: '/biblioteca/enviar', params: { ...(comuna ? { comuna } : {}), ...(collection ? { collection } : {}) } });
   const sectionTabs = onShowSaved ? <LibrarySectionTabs value="documentos" onChange={(next) => { if (next === 'salvos') onShowSaved(); }} /> : null;
   return <>
-    <List style={styles.flex} contentInsetAdjustmentBehavior="never" automaticallyAdjustContentInsets={false} contentContainerStyle={styles.content} data={documents.items.filter((item) => !removedSaves.includes(item.id))} keyExtractor={(item) => item.id}
+    <List style={styles.flex} contentInsetAdjustmentBehavior="never" automaticallyAdjustContentInsets={false} maintainVisibleContentPosition={{ minIndexForVisible: 0 }} contentContainerStyle={styles.content} data={documents.items.filter((item) => !removedSaves.includes(item.id))} keyExtractor={(item) => item.id}
       keyboardShouldPersistTaps="handled" refreshing={pullRefresh.refreshing} onRefresh={pullRefresh.onRefresh} onEndReached={documents.loadMoreError ? undefined : documents.loadMore} onEndReachedThreshold={0.4}
       ListHeaderComponent={<>
         {isEmptyLibrary ? <View style={styles.emptyLibrary}>

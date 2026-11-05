@@ -25,7 +25,15 @@ export type PaginatedData<T> = Omit<State<T>, 'load' | 'nextCursor'> & {
    * e `refreshError` explica o motivo; sem itens, a lista vai para o estado de erro.
    */
   refresh: () => void;
-  /** Atualiza em segundo plano sem acionar loader nem alterar o offset da lista. */
+  /**
+   * Atualiza em segundo plano sem acionar loader nem alterar o offset da lista.
+   *
+   * Recarrega a janela já carregada (todas as páginas obtidas), do início, seguindo os
+   * cursores novos. Assim inserções, remoções e mudanças de ordenação são aplicadas na
+   * janela inteira, em vez de manter uma cauda antiga ao lado da primeira página nova.
+   * Se a janela não couber mais (o servidor chegou ao fim), a lista passa a refletir
+   * exatamente o que ainda existe.
+   */
   revalidate: () => void;
   /** Acrescenta um item criado pela pessoa, sem duplicar se ele já tiver chegado da API. */
   append: (item: T) => void;
@@ -53,6 +61,10 @@ function toError(err: unknown): Error {
   return err instanceof Error ? err : new Error(String(err));
 }
 
+function isAccessDenied(error: Error): boolean {
+  return error instanceof NotFoundError || (error instanceof ApiError && [401, 403, 404].includes(error.status));
+}
+
 /**
  * Lista com paginação por cursor: primeira página, "carregar mais", puxar para atualizar.
  *
@@ -66,14 +78,32 @@ export function usePaginatedData<T extends { id: string }>(
   // Cada carga da primeira página abre uma "geração"; respostas de gerações antigas são ignoradas.
   const generation = useRef(0);
   const loadingMore = useRef(false);
+  /** Páginas do servidor que formam os itens atuais; a revalidação recarrega essa janela. */
+  const pageCount = useRef(1);
+  /** Invalida uma revalidação em andamento quando a consulta ou um refresh assume o controle. */
+  const revalidateToken = useRef(0);
+  const revalidating = useRef(false);
+  /** Busca de página em andamento; a revalidação espera por ela para não descartar a página. */
+  const loadMorePromise = useRef<Promise<void> | null>(null);
+  const loadMoreToken = useRef(0);
+  /** "Carregar mais" pedido durante a revalidação; roda depois, com o cursor novo. */
+  const pendingLoadMore = useRef(false);
+  const [loadMoreTick, setLoadMoreTick] = useState(0);
 
   const fetchFirstPage = useCallback(
-    (mode: 'initial' | 'refresh' | 'revalidate') => {
+    (mode: 'initial' | 'refresh') => {
       const current = ++generation.current;
+      // A primeira página nova invalida paginação e revalidação que ainda estejam no ar.
+      loadMoreToken.current += 1;
       loadingMore.current = false;
+      loadMorePromise.current = null;
+      revalidateToken.current += 1;
+      revalidating.current = false;
+      pendingLoadMore.current = false;
       load(null).then(
         (page) => {
           if (current !== generation.current) return;
+          pageCount.current = 1;
           setState({
             ...initialState(load),
             status: 'success',
@@ -85,9 +115,8 @@ export function usePaginatedData<T extends { id: string }>(
           if (current !== generation.current) return;
           const error = toError(err);
           setState((prev) =>
-            mode !== 'initial' && prev.load === load && prev.status === 'success' &&
-            !(error instanceof NotFoundError) && !(error instanceof ApiError && [401, 403, 404].includes(error.status))
-              ? { ...prev, isRefreshing: false, refreshError: mode === 'revalidate' ? null : error }
+            mode !== 'initial' && prev.load === load && prev.status === 'success' && !isAccessDenied(error)
+              ? { ...prev, isRefreshing: false, loadingMore: false, refreshError: error }
               : { ...initialState(load), status: 'error', error },
           );
         },
@@ -106,41 +135,127 @@ export function usePaginatedData<T extends { id: string }>(
   const refresh = useCallback(() => {
     setState((prev) =>
       prev.load === load && prev.items.length > 0
-        ? { ...prev, isRefreshing: true, refreshError: null }
+        ? { ...prev, isRefreshing: true, loadingMore: false, refreshError: null }
         : initialState(load),
     );
     fetchFirstPage('refresh');
   }, [fetchFirstPage, load]);
 
   const revalidate = useCallback(() => {
-    if (!sameQuery || state.status !== 'success') return;
-    setState((prev) => prev.load === load && prev.status === 'success' ? { ...prev, refreshError: null } : prev);
-    fetchFirstPage('revalidate');
-  }, [fetchFirstPage, load, sameQuery, state.status]);
+    if (!sameQuery || state.status !== 'success' || state.isRefreshing || revalidating.current) return;
+    const current = generation.current;
+    const token = ++revalidateToken.current;
+    revalidating.current = true;
+    pendingLoadMore.current = false;
+    setState((prev) =>
+      prev.load === load && prev.status === 'success' ? { ...prev, refreshError: null } : prev,
+    );
+
+    void (async () => {
+      try {
+        // Não começa uma janela nova por cima de uma página que ainda vai ser anexada.
+        const inFlight = loadMorePromise.current;
+        if (inFlight) await inFlight;
+        if (current !== generation.current || token !== revalidateToken.current) return;
+
+        const pagesToLoad = Math.max(1, pageCount.current);
+        const pages: T[][] = [];
+        let cursor: string | null = null;
+        let nextCursor: string | null = null;
+        for (let index = 0; index < pagesToLoad; index += 1) {
+          const page = await load(cursor);
+          if (current !== generation.current || token !== revalidateToken.current) return;
+          pages.push(page.items);
+          nextCursor = page.nextCursor;
+          if (!nextCursor) break;
+          cursor = nextCursor;
+        }
+
+        const items = mergeById(...pages);
+        pageCount.current = pages.length;
+        setState((prev) =>
+          prev.load === load && prev.status === 'success'
+            ? {
+                ...prev,
+                status: 'success',
+                items,
+                nextCursor,
+                loadingMore: false,
+                loadMoreError: null,
+                isRefreshing: false,
+                refreshError: null,
+              }
+            : prev,
+        );
+      } catch (err: unknown) {
+        if (current !== generation.current || token !== revalidateToken.current) return;
+        const error = toError(err);
+        setState((prev) => {
+          if (prev.load !== load) return prev;
+          // Recusa de acesso não pode conservar conteúdo privado na tela.
+          if (isAccessDenied(error)) return { ...initialState(load), status: 'error', error };
+          // Revalidação silenciosa: o conteúdo anterior continua válido.
+          return { ...prev, isRefreshing: false, loadingMore: false, refreshError: null };
+        });
+      } finally {
+        if (token === revalidateToken.current) {
+          revalidating.current = false;
+          if (pendingLoadMore.current && current === generation.current) {
+            pendingLoadMore.current = false;
+            setLoadMoreTick((tick) => tick + 1);
+          }
+        }
+      }
+    })();
+  }, [load, sameQuery, state.status, state.isRefreshing]);
 
   const loadMore = useCallback(() => {
-    if (!sameQuery || state.status !== 'success' || !state.nextCursor || loadingMore.current) return;
+    if (!sameQuery || state.status !== 'success' || state.isRefreshing || !state.nextCursor) return;
+    // Uma página já em voo será incluída na janela revalidada; não pede outra por cima.
+    if (loadingMore.current) return;
+    if (revalidating.current) {
+      // Espera a janela revalidada para pedir a próxima página com o cursor novo.
+      pendingLoadMore.current = true;
+      return;
+    }
     loadingMore.current = true;
     const current = generation.current;
+    const token = ++loadMoreToken.current;
+    const cursor = state.nextCursor;
     setState((prev) => ({ ...prev, loadingMore: true, loadMoreError: null }));
-    load(state.nextCursor).then(
-      (page) => {
-        if (current !== generation.current) return;
-        loadingMore.current = false;
-        setState((prev) => ({
-          ...prev,
-          items: mergeById(prev.items, page.items),
-          nextCursor: page.nextCursor,
-          loadingMore: false,
-        }));
-      },
-      (err: unknown) => {
-        if (current !== generation.current) return;
-        loadingMore.current = false;
-        setState((prev) => ({ ...prev, loadingMore: false, loadMoreError: toError(err) }));
-      },
-    );
-  }, [load, sameQuery, state.status, state.nextCursor]);
+    let request: Promise<void>;
+    request = load(cursor)
+      .then(
+        (page) => {
+          if (current !== generation.current || token !== loadMoreToken.current) return;
+          loadingMore.current = false;
+          pageCount.current += 1;
+          setState((prev) => ({
+            ...prev,
+            items: mergeById(prev.items, page.items),
+            nextCursor: page.nextCursor,
+            loadingMore: false,
+          }));
+        },
+        (err: unknown) => {
+          if (current !== generation.current || token !== loadMoreToken.current) return;
+          loadingMore.current = false;
+          setState((prev) => ({ ...prev, loadingMore: false, loadMoreError: toError(err) }));
+        },
+      )
+      .finally(() => {
+        if (loadMorePromise.current === request) loadMorePromise.current = null;
+      });
+    loadMorePromise.current = request;
+  }, [load, sameQuery, state.status, state.isRefreshing, state.nextCursor]);
+
+  // Um pedido feito durante a revalidação só pode rodar depois que os cursores novos chegam.
+  const handledLoadMoreTick = useRef(0);
+  useEffect(() => {
+    if (loadMoreTick === 0 || handledLoadMoreTick.current === loadMoreTick) return;
+    handledLoadMoreTick.current = loadMoreTick;
+    loadMore();
+  }, [loadMore, loadMoreTick]);
 
   const append = useCallback(
     (item: T) => setState((prev) => (prev.load === load ? { ...prev, items: mergeById(prev.items, [item]) } : prev)),
