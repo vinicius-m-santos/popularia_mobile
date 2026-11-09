@@ -16,6 +16,9 @@
     },
     "staging": {
       "distribution": "internal",
+      "android": {
+      "buildType": "apk"
+      },
       "env": {
         "EXPO_PUBLIC_API_URL": "https://api-stg.popularia.com.br/api/v1",
         "EXPO_PUBLIC_SENTRY_ENVIRONMENT": "staging",
